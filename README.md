@@ -103,6 +103,7 @@ raw/1303_akto.fg5, 1303_akto001.gsf, …          original, not changed
 raw/g9auto/1303_akto.fg5, 1303_akto001.gsf, …   working copy
 raw/g9auto/1303_akto.project.txt, .set.txt      result
 raw/g9auto/1303_akto_0.*, 1303_akto_vgg.*       passes for the effective height
+raw/g9auto/OceanLoad-1303_akto_FES2004.olf, .dff   ocean load and delta factors
 ```
 
 The `.fg5` file is copied again at every run; the reports and unchanged sets are kept.
@@ -110,7 +111,8 @@ The `.fg5` file is copied again at every run; the reports and unchanged sets are
 ## Ocean load
 
 A project with the ETGTAB tide refers to a delta factor file (`.dff`) and an ocean load file (`.olf`).
-g9auto computes them with g9 for the coordinates of the station and writes them to the working folder as `OceanLoad-<project>_<model>`. Settings in `config.yaml`:
+g9auto computes them with g9 for the coordinates of the station and writes them to the working folder
+as `OceanLoad-<project>_<model>`. Settings in `config.yaml`:
 
 - `ocean_load.compute`: `always` (default), `missing` (only if the project files do not exist) or `never`;
 - `ocean_load.model`: `FES2004` (default; about 20 s per station, without the long-period waves Mf, Mm,
@@ -119,12 +121,13 @@ g9auto computes them with g9 for the coordinates of the station and writes them 
 A config without this section uses the defaults.
 
 The waves depend on the place, but g9 does not check for which place a file was made. With
-`missing` or `never` make sure that the existing `.olf` belongs to the station. If the ocean load is off in the project, it stays off.
+`missing` or `never` make sure that the existing `.olf` belongs to the station.
+If the ocean load is off in the project, it stays off.
 
 ## Effective height
 
-If neither `h_eff` nor `h_eff_plate` is given but `a` and `b` are, g9 is run with zero gradient (`<project>_0`) and with
-−3.086 µGal/cm (`<project>_vgg`), and `h_eff` is found from the difference. Existing `_0` and `_vgg`
+If neither `h_eff` nor `h_eff_plate` is given but `a` and `b` are, g9 is run with zero gradient
+(`<project>_0`) and with −3.086 µGal/cm (`<project>_vgg`), and `h_eff` is found from the difference. Existing `_0` and `_vgg`
 reports are reused only if their parameters equal the current ones and each other; the reason for a
 recalculation is written to the log. `--force` always recalculates them.
 

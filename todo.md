@@ -14,50 +14,6 @@ Tasks:
 
 ---
 
-### Replace fixed sleeps with explicit waits
-
-The current GUI automation relies heavily on `time.sleep()`, which makes the workflow sensitive to system performance and application response times.
-
-Tasks:
-
-* Replace `time.sleep()` with `pywinauto` wait methods where possible.
-* Use `wait("visible")`, `wait("enabled")`, and similar state-based checks.
-* Create reusable helper functions for waiting on dialogs and controls.
-* Minimize arbitrary delays.
-
-Expected result:
-
-* More reliable automation.
-* Faster execution on responsive systems.
-* Better compatibility across different machines.
-
----
-
-### Capture screenshots on failures
-
-GUI automation failures can be difficult to diagnose from logs alone.
-
-Tasks:
-
-* Automatically capture screenshots when exceptions occur.
-
-* Save screenshots to:
-
-  ```
-  logs/screenshots/
-  ```
-
-* Include timestamps in filenames.
-
-* Log the screenshot path together with the error message.
-
-Expected result:
-
-* Easier troubleshooting.
-* Faster identification of unexpected dialogs or UI changes.
-
----
-
 ### Improve startup logging
 
 Provide more visibility into application startup and configuration.
@@ -78,62 +34,6 @@ Expected result:
 ---
 
 ## Medium Priority
-
-### Centralize GUI control identifiers
-
-Many GUI controls are currently referenced using raw numeric IDs.
-
-Tasks:
-
-* Create a dedicated module or class containing all control IDs.
-* Replace hardcoded values with named constants.
-
-Example:
-
-```python
-LASER_SETUP_BUTTON = 1029
-CORRECTIONS_SETUP_BUTTON = 1454
-UNCERTAINTIES_SETUP_BUTTON = 1241
-```
-
-Expected result:
-
-* Improved readability.
-* Easier maintenance after g9 updates.
-
----
-
-### Log g9auto version
-
-Tasks:
-
-* Display the current g9auto version during startup.
-* Include version information in log files.
-
-Example:
-
-```text
-[INFO] g9auto version 0.4.1
-```
-
-Expected result:
-
-* Easier debugging across different installations.
-
----
-
-### Log g9 version
-
-Tasks:
-
-* Detect and log the installed g9 version.
-* Record the version at startup.
-
-Expected result:
-
-* Easier identification of compatibility issues after g9 updates.
-
----
 
 ### Add dry-run mode
 

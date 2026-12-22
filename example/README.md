@@ -51,7 +51,8 @@ Notes:
 
 - `polar_x` and `polar_y` are computed automatically from `date` (IERS).
 - If `transfer_height` is omitted, the result refers to the effective height.
-- If `h_eff` is omitted, `run_app` performs two runs (`vgg = 0` and
-	`vgg = -3.086`), computes effective height by:
-	`h_eff = (gravity(-3.086) - gravity(0)) / -3.086`, then runs final
-	processing with computed gradient between `h_eff` and `transfer_height`.
+- If `h_eff` and `h_eff_plate` are omitted, g9auto makes two extra passes (`vgg = 0` and
+  `vgg = -3.086`), finds the effective height from their difference, and then makes the final pass
+  with the gradient computed between `h_eff` and `transfer_height`.
+- The ocean load files are computed for the coordinates of the station.
+- The results are in the subfolder `g9auto` next to the project; the original project is not changed.
