@@ -7,7 +7,7 @@ from typing import NamedTuple
 import pandas as pd
 from pywinauto.application import Application, ProcessNotFoundError
 
-from g9auto import controls as ids, ocean_load
+from g9auto import controls as ids, ocean_load, outputs
 from g9auto.checks import (
     check_labels, check_same_settings, expected_gravity_values, expected_uncertainties, load_checked,
     set_report_path,
@@ -27,6 +27,7 @@ from g9auto.workspace import prepare_workspace
 log = get_logger()
 
 DEFAULT_TIMEOUT = 60  # s without progress
+EXPORT_TIMEOUT = 300  # s, the text of the drops may be more than 100 MB
 OCEAN_LOAD_TIMEOUT = 900  # s, FES2004 reads more than 1 GB of wave files
 
 
@@ -371,6 +372,37 @@ def wait_processing(app, main, report_path, before, timeout):
     log.info(f'Processing finished in {time.monotonic() - started:.0f} s')
 
 
+def select_outputs(app, main, config):
+    '''Switch the optional text files on or off; the settings that are not given are kept'''
+    settings = outputs.get_settings(config)
+    states = {name: settings[name] for name in outputs.PASS_FILES if name in settings}
+    if not states:
+        return
+    wait_main_ready(app, main)
+    with dialog_opened_by(app, lambda: main.menu_select(ids.Menu.TEXT_OUTPUT),
+                          ids.Title.TEXT_OUTPUT) as dialog:
+        for name, state in states.items():
+            set_checkbox(dialog, ids.TextOutput.CHECKBOXES[name], state, f'Output {name}')
+    wait_main_ready(app, main)
+
+
+def export_project(app, main, project_path):
+    '''Project->Export: settings and drops of the project as text'''
+    wait_main_ready(app, main)
+    main.menu_select(ids.Menu.EXPORT)
+    wait_until(app, lambda: open_dialogs(app), EXPORT_TIMEOUT, 'the project was not exported')
+    text = describe_dialog(open_dialogs(app)[0])
+    if ids.ExportMessage.TEXT not in text:
+        raise GuiError(f'unexpected dialog {text}')
+    message = wait_dialog(app, ids.Title.MESSAGE)
+    close_dialog(app, message, ids.Title.MESSAGE, ids.ExportMessage.CLOSE)
+    for path in outputs.export_files(project_path):
+        if not os.path.exists(path) or not os.path.getsize(path):
+            raise GuiError(f'g9 did not write {path}')
+    log.info('Project exported: ' + ', '.join(
+        os.path.basename(path) for path in outputs.export_files(project_path)))
+
+
 def run_single_pass(app, main, project_path, row, config, vgg, vgg_ste, transfer_height, report_name=None):
     '''Run a single processing pass with the given parameters'''
     row = row.copy()
@@ -379,6 +411,8 @@ def run_single_pass(app, main, project_path, row, config, vgg, vgg_ste, transfer
 
     timeout = float((config.get('processing') or {}).get('timeout_seconds') or DEFAULT_TIMEOUT)
     report_path = report_txt_path(project_path, report_name)
+    outputs.remove_old_files(report_path)
+    select_outputs(app, main, config)
     before = [_stamp(path) for path in (report_path, set_report_path(report_path))]
     main_report = report_txt_path(project_path)
     try:
@@ -387,6 +421,8 @@ def run_single_pass(app, main, project_path, row, config, vgg, vgg_ste, transfer
     finally:
         if os.path.exists(main_report) and os.path.getsize(main_report) == 0:
             os.remove(main_report)  # the empty file made by start_processing
+    if missing := outputs.missing_files(report_path, config):
+        raise GuiError(f'g9 did not write {", ".join(missing)}')
     save_project(app, main)
 
 
@@ -470,6 +506,8 @@ def _process_opened(app, main, project_path, row, config, force):
         raise StationError('final report rejected: ' + '; '.join(problems))
     for problem in check_labels(report, row, config, comments_text(config)):
         log.warning(f'Final report: {problem}')
+    if outputs.get_settings(config).get(outputs.EXPORT):
+        export_project(app, main, project_path)
     return reports + [report]
 
 
@@ -483,6 +521,7 @@ def process_stations(df, config, force=False):
         Reports of the successful stations and the outcome of every station.
     '''
     ocean_load.get_settings(config)  # InputError before g9 is started
+    outputs.get_settings(config)
     results, outcomes = [], []
     app = main = None
     exe = config['paths']['g9_exe']

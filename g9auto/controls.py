@@ -17,6 +17,8 @@ class Menu:
     CLOSE = 'Project->Close'
     SETUP = 'Process->Setup'
     GO = 'Process->Go'
+    TEXT_OUTPUT = 'Output->Text...'
+    EXPORT = 'Project->Export'
 
 
 class Title:
@@ -30,6 +32,8 @@ class Title:
     ETGTAB = 'ETGTAB Setup'
     OCEAN_LOAD = 'OceanLoad'
     LOAD_TERMS = 'Load Terms'
+    TEXT_OUTPUT = 'Output Selection'
+    MESSAGE = 'Micro-g'
     OVERRIDE = 'Override Dialog'
     CHANGE_FILE_NAME = 'Change File Name'
 
@@ -153,6 +157,15 @@ class Uncertainties:
         'System (µGal):': 1013,
         'Grad. Uncert. (µGal/cm):': 1014,
     }
+
+
+class TextOutput:
+    CHECKBOXES = {'drops': 1173, 'raw': 1174, 'residuals': 1175}
+
+
+class ExportMessage:
+    TEXT = 'Export Complete'
+    CLOSE = 2  # the only button of the message has this id
 
 
 class Comments:

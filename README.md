@@ -124,6 +124,16 @@ The waves depend on the place, but g9 does not check for which place a file was 
 `missing` or `never` make sure that the existing `.olf` belongs to the station.
 If the ocean load is off in the project, it stays off.
 
+## Optional files
+
+The section `output` of `config.yaml` switches on more files in the working folder:
+
+- `drops`, `raw`, `residuals`: `.drop.txt`, `.raw.txt` and `.res.txt` of every pass (`Output > Text…`);
+- `export`: `.fg5.txt` and `.gsf.txt` with the settings of the final pass (`Project > Export`).
+
+If a requested file of `_0` or `_vgg` does not exist, both passes are run again. Old optional files of a
+pass are removed before the pass, so they always belong to the last run.
+
 ## Effective height
 
 If neither `h_eff` nor `h_eff_plate` is given but `a` and `b` are, g9 is run with zero gradient

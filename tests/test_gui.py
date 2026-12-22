@@ -209,6 +209,7 @@ def test_unexpected_dialog_is_not_answered(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('fails', [False, True])
 def test_empty_placeholder_is_removed(tmp_path, monkeypatch, row, config, fails):
+    monkeypatch.setattr(core, 'select_outputs', lambda *args: None)
     project = str(tmp_path / 'x.fg5')
 
     def wait_processing(*args):

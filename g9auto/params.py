@@ -17,6 +17,7 @@ from g9auto.errors import InputError, StationError
 from g9auto.gradient import vgg_from_quadratic, vgg_ste_from_quadratic
 from g9auto.heights import check_height, h_eff_from_plate, plate_from_h_eff
 from g9auto.loader import GRAVITY_KEY
+from g9auto.outputs import missing_files
 from g9auto.logger import get_logger
 
 log = get_logger()
@@ -187,6 +188,8 @@ def load_pair(row, config: dict, project_path: str):
         )
         reports.append(report)
         problems += [f'{suffix}: {problem}' for problem in found]
+        problems += [f'{suffix}: {os.path.basename(path)}: no such file' for path in
+                     missing_files(report_txt_path(project_path, base_name + suffix), config)]
     if None not in reports:
         problems += [f'_0 and _vgg differ: {problem}' for problem in check_same_settings(*reports)]
     return reports[0], reports[1], problems

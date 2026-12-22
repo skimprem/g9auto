@@ -103,6 +103,13 @@ processing:
   # reported as failed. It does not depend on the number of sets.
   timeout_seconds: 60
 
+# Optional files, written to the working folder of the station.
+output:
+  drops: false      # <project>.drop.txt: every drop, for every pass
+  raw: false        # <project>.raw.txt: fringe times (large)
+  residuals: false  # <project>.res.txt
+  export: false     # <project>.fg5.txt and .gsf.txt (Project > Export) after the final pass
+
 # Files of the ocean load (.olf) and delta factors (.dff) for projects with
 # the ETGTAB tide and the ocean load switched on.
 ocean_load:
