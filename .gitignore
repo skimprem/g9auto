@@ -13,3 +13,6 @@
 /*.egg-info
 /.idea
 /.vscode
+
+# Real station data and reports: not public, never commit
+/tests/data/

@@ -2,7 +2,7 @@
 # Run from repository root:
 #   g9auto run --site example/site_akto.yaml --config config.yaml
 
-fg5_file: ./example/1303_akto.fg5
+fg5_file: ./akto/1303_akto.fg5  # relative to this file
 date: 2023-07-28
 
 site:
@@ -12,17 +12,17 @@ site:
   latitude: 50.2886
   longitude: 57.1663
   elevation: 199.0
-  setup_height: 1.0 # cm
+  setup_height: -1.0 # cm, as "Setup Height" in g9
   # transfer_height: 67.2 # cm
-  # h_eff: 0.672 # m
-  # h_eff_plate: 0.682 # m
+  # h_eff: 67.2 # cm
+  # h_eff_plate: 68.2 # cm, = h_eff - setup_height
 
   # Option A: direct gradient value (operator-provided), µGal/cm.
-  # gradient: -2.738
-  # gradient_ste: 0.057
+  # vgg: -2.738
+  # vgg_ste: 0.057
 
   # Option B: compute from quadratic profile.
-  # Remove "gradient" and "gradient_ste" above to activate this block.
+  # Remove "vgg" and "vgg_ste" above to activate this block.
   gradient_params:
     a: -274.74
     b: 1.30

@@ -2,6 +2,18 @@
 
 ## High Priority
 
+### Update the calibration data
+
+The author will provide the new values. Until then the values of `config.yaml` stay as they are.
+
+Tasks:
+
+* Check the blue wavelength of A10 #063 on 2024-09-01 against the certificate.
+* Add the newer rubidium calibration of A10 #063; now later dates are rejected.
+* Add calibration, corrections and error budget of the FG5 and FG5-X to `instruments`.
+
+---
+
 ### Replace fixed sleeps with explicit waits
 
 The current GUI automation relies heavily on `time.sleep()`, which makes the workflow sensitive to system performance and application response times.

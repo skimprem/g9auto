@@ -1,643 +1,530 @@
-import time
 import os
+import time
+import traceback
 from datetime import datetime
+from typing import NamedTuple
+
 import pandas as pd
-import pywinauto.keyboard as keyboard
-from pywinauto.application import Application
+from pywinauto.application import Application, ProcessNotFoundError
+
+from g9auto import controls as ids, ocean_load
+from g9auto.checks import (
+    check_labels, check_same_settings, expected_gravity_values, expected_uncertainties, load_checked,
+    set_report_path,
+)
+from g9auto.errors import GuiError, StationError
+from g9auto.gui import (
+    POLL, button, close_dialog, describe_dialog, dialog_opened_by, file_version, fill,
+    notify_focus_lost, open_dialogs, save_screenshot, select_tab, set_checkbox, wait_dialog, wait_main_ready,
+    wait_until,
+)
+from g9auto.instruments import L_SERIES, WEO100, WEO200, ProjectInfo, match_project
+from g9auto.loader import GRAVITY_KEY
 from g9auto.logger import get_logger
-from g9auto.loader import read_project
-from g9auto.params import resolve_g9_params
+from g9auto.params import report_txt_path, resolve_g9_params, two_pass_h_eff
+from g9auto.workspace import prepare_workspace
 
 log = get_logger()
 
-
-def wait_main_enabled(main, timeout=30.0, poll=0.2):
-    '''Wait until main g9 window is enabled for menu actions.'''
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            if main.is_enabled():
-                return True
-        except Exception as e:
-            log.error(f"Exception while waiting for main window to be enabled: {e}")
-        time.sleep(poll)
-    return False
+DEFAULT_TIMEOUT = 60  # s without progress
+OCEAN_LOAD_TIMEOUT = 900  # s, FES2004 reads more than 1 GB of wave files
 
 
-def find_and_fill_edit(dialog, label_text, value):
-    '''Finds a Static element with label_text and fills the nearest Edit element to the right'''
-    try:
-        # Find visible Static labels only (tab pages often contain hidden duplicates).
-        label_text_l = str(label_text).lower()
-        static_candidates = []
-        for child in dialog.children():
-            try:
-                if child.class_name() != 'Static':
-                    continue
-                if not child.is_visible():
-                    continue
-                text = child.window_text() or ''
-                if label_text_l in text.lower():
-                    rect = child.rectangle()
-                    static_candidates.append((rect.top, rect.left, child))
-            except Exception as e:
-                log.error(f"Error processing child control: {child}, Exception: {e}")
-
-        if not static_candidates:
-            return False
-
-        # Prefer top-left label among visible matches for deterministic behavior.
-        static_candidates.sort(key=lambda x: (x[0], x[1]))
-        static_elem = static_candidates[0][2]
-        static_rect = static_elem.rectangle()
-
-        # find Edit elements and locate the nearest one to the right of the Static element
-        candidates = []
-
-        # get all children of the dialog
-        all_children = list(dialog.children())
-
-        for child in all_children:
-            try:
-                if child.class_name() == 'Edit':
-                    if not child.is_visible():
-                        continue
-                    child_rect = child.rectangle()
-
-                    # check if the Edit is to the right and on the same row as the Static element
-                    same_row = abs(child_rect.top - static_rect.top) < 12
-                    is_to_the_right = child_rect.left > static_rect.right
-
-                    if same_row and is_to_the_right:
-                        distance = child_rect.left - static_rect.right
-                        candidates.append((distance, child))
-            except Exception as e:
-                log.error(f"Error processing child control: {child}, Exception: {e}")
-
-        if candidates:
-            # Choose the candidate with the smallest distance
-            candidates.sort(key=lambda x: x[0])
-            closest_edit = candidates[0][1]
-
-            closest_edit.set_text(str(value))
-            return True
-        else:
-            return False
-
-    except Exception as e:
-        log.error(f"Exception in find_and_fill_edit: {e}")
-        return False
-
-
-def fill_multiline_field(edit_control, text, clear=False):
-    '''Fill field with multiline text - add new content with line breaks and separator'''
-    try:
-        if clear:
-            edit_control.set_text('')  # Clear existing text
-            time.sleep(0.3)
-
-        # Click on the field to ensure it has focus
-        edit_control.click()
-        time.sleep(0.3)
-
-        # Move to the end of the field
-        keyboard.send_keys('^{END}')
-        time.sleep(0.2)
-
-        # Add one line break
-        keyboard.send_keys('^{ENTER}')
-        time.sleep(0.2)
-
-        # Add another line break
-        keyboard.send_keys('^{ENTER}')
-        time.sleep(0.3)
-
-        # Split by lines
-        lines = text.split('\n')
-        log.ok(f"Filling {len(lines)} lines of text")
-
-        # Type each line character by character, handling spaces explicitly
-        for i, line in enumerate(lines):
-            log.ok(f"Line {i}: {line[:50] if len(line) > 50 else line}")
-
-            # Type each character, converting spaces to {SPACE}
-            for char in line:
-                if char == ' ':
-                    keyboard.send_keys('{SPACE}')
-                else:
-                    keyboard.send_keys(char)
-
-            time.sleep(0.1)
-
-            # Add line break for all lines except the last
-            if i < len(lines) - 1:
-                keyboard.send_keys('^{ENTER}')  # Ctrl+Enter for line break
-                time.sleep(0.1)
-
-        log.ok("Text filled successfully")
-        return True
-    except Exception as e:
-        log.fail(f"Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
-
+# ── Project ──────────────────────────────────────────────────────────────────
 
 def open_project(app, main, project_path):
-    '''Open project using the main window's menu'''
-    time.sleep(1)
-    main.menu_select('Project->&Open Project...')
-
-    time.sleep(1)
-
-    # find dialog for opening file by class (standard dialog class)
-    file_dialog = app.window(class_name='#32770')
-    file_dialog.wait('visible', timeout=5)
-    log.debug("File Dialog Opened")
-
-    # try to find ComboBox Edit control
-    edit_controls = file_dialog.child_window(class_name='Edit')
-    edit_controls.set_text(project_path)
-    log.debug("Path entered")
-
-    # Enter key or click Open/OK button
-    time.sleep(1)
-    keyboard.send_keys('{ENTER}')
-    time.sleep(1)
-    log.debug("File opened")
-
-
-def info_tab(setup_dialog, row):
-    '''Fill Information tab with data from DataFrame row'''
-    # go to Information tab if it exists
-    info_tab_dialog = setup_dialog.child_window(title_re='.*Information.*')
-    info_tab_dialog.click()
-    time.sleep(1)
-    log.section("Information Tab")
-
-    # fill fields from DataFrame
-    find_and_fill_edit(setup_dialog, 'Name:', row.site)
-    log.ok(f"Name: {row.site}")
-    find_and_fill_edit(setup_dialog, 'Code:', row.code)
-    log.ok(f"Code: {row.code}")
-    find_and_fill_edit(setup_dialog, 'Latitude', row.latitude)
-    log.ok(f"Latitude: {row.latitude:.6f}")
-    find_and_fill_edit(setup_dialog, 'Longitude', row.longitude)
-    log.ok(f"Longitude: {row.longitude:.6f}")
-    find_and_fill_edit(setup_dialog, 'Elevation', row.elevation)
-    log.ok(f"Elevation: {row.elevation:.1f}")
-    find_and_fill_edit(setup_dialog, 'Gradient', row.vgg)
-    log.ok(f"Gradient: {row.vgg:.3f}")
-    find_and_fill_edit(setup_dialog, 'Transfer Height', row.transfer_height)
-    log.ok(f"Transfer Height: {row.transfer_height}")
-    find_and_fill_edit(setup_dialog, 'Polar X', row.polar_x)
-    log.ok(f"Polar X: {row.polar_x:.3f}")
-    find_and_fill_edit(setup_dialog, 'Polar Y', row.polar_y)
-    log.ok(f"Polar Y: {row.polar_y:.3f}")
-
-    # click "Set" button
-    time.sleep(0.5)
-    set_button = setup_dialog.child_window(title='Set', class_name='Button')
-    set_button.click()
-    log.ok("\"Set\" button clicked")
-
-    time.sleep(1)
-
-
-def system_tab(app, setup_dialog, row):
-    '''Fill System tab with data from DataFrame row'''
-    # Transition to System tab - find tab control and select the desired tab
-    system_tab_dialog = setup_dialog.child_window(class_name='SysTabControl32')
-    # Choose System tab (index 1, as Information - 0)
-    system_tab_dialog.select(1)  # 1 = System tab
-    log.section("System Tab")
-
-    time.sleep(1)
-
-    # find the Laser button (Group)
-    setup_button = setup_dialog.child_window(control_id=1029, class_name='Button')
-    setup_button.click()
-    log.ok("Laser Setup button pressed")
-
-    time.sleep(1)
-
-    laser_setup_dialog = app.window(title_re='.*L Series.*')
-    laser_setup_dialog.wait('visible', timeout=5)
-    log.ok("L Series dialog opened")
-
-    time.sleep(1)
-
-    # find and fill fields Red Lock and Blue Lock in the Wavelengths group
-    find_and_fill_edit(laser_setup_dialog, 'Red Lock', row.red)
-    log.ok(f"Red Lock: {row.red:.8f}")
-    find_and_fill_edit(laser_setup_dialog, 'Blue Lock', row.blue)
-    log.ok(f"Blue Lock: {row.blue:.8f}")
-
-    time.sleep(0.5)
-
-    # close L Series dialog (try OK button first, then Close)
-    ok_button = laser_setup_dialog.child_window(title='OK', class_name='Button')
-    ok_button.click()
-    log.ok("L Series dialog closed with OK button")
-
-    time.sleep(2)
-
-    # return to Setup dialog and click Advanced button on System tab
-    advanced_button = setup_dialog.child_window(title='Advanced...', class_name='Button')
-    advanced_button.click()
-    log.ok("Advanced button clicked")
-
-    time.sleep(2)
-
-    advanced_dialog = app.window(title_re='.*Advanced.*')
-    advanced_dialog.wait('visible', timeout=5)
-    log.ok("Advanced Settings dialog opened")
-
-    time.sleep(1)
-
-    # find and fill Clock Frequency field
-    find_and_fill_edit(advanced_dialog, 'Clock Frequency', row.frequency)
-    log.ok(f"Clock Frequency: {row.frequency:.6f}")
-
-    time.sleep(0.5)
-
-    ok_button = advanced_dialog.child_window(title='OK', class_name='Button')
-    ok_button.click()
-    log.ok("Advanced Settings dialog closed")
-
-    time.sleep(1)
-
-
-def control_tab(app, setup_dialog, config):
-    '''Fill Control tab with data from config'''
-    # go to control tab
-    tab_control = setup_dialog.child_window(class_name='SysTabControl32')
-    tab_control.select(3)  # 3 = Control tab (Information=0, System=1, Acquisition=2, Control=3)
-    log.section("Control Tab")
-
-    time.sleep(1)
-
-    # Press the Setup button in the Corrections group
-    setup_button = setup_dialog.child_window(control_id=1454, class_name='Button')
-    setup_button.click()
-    log.ok("Corrections Setup button pressed")
-
-    time.sleep(2)
-
-    # Find the Corrections Setup dialog
-    corrections_dialog = app.window(title_re='.*Corrections.*')
-    corrections_dialog.wait('visible', timeout=5)
-    log.ok("Corrections Setup dialog opened")
-
-    time.sleep(1)
-
-    # Determine which checkboxes should be checked
-    checkboxes_to_check = config['corrections']['checkboxes']
-
-    all_controls = list(corrections_dialog.children())
-
-    for checkbox_name, should_be_checked in checkboxes_to_check.items():
-        checkbox = None
-        for control in all_controls:
-            try:
-                if control.class_name() == 'Button' and control.window_text() == checkbox_name:
-                    checkbox = control
-                    break
-            except Exception:
-                pass
-
-        if checkbox:
-            # Check the current state of the checkbox
-            try:
-                is_checked = checkbox.is_checked()
-                if is_checked != should_be_checked:
-                    checkbox.click()
-                    log.ok(f"{checkbox_name}: {should_be_checked}")
-                    time.sleep(0.3)
-            except Exception as e:
-                log.fail(f"{checkbox_name}: {e}")
-        else:
-            log.fail(f"{checkbox_name} not found")
-
-    # Fill Edit fields with values from config
-    correction_values = config['corrections']['values']
-
-    # Collect all Edit fields
-    edit_fields = []
-    for control in all_controls:
-        try:
-            if control.class_name() == 'Edit':
-                rect = control.rectangle()
-                edit_fields.append((rect.top, control))
-        except Exception as e:
-            log.error(f"Error processing child control: {control}, Exception: {e}")
-
-    # Sort by vertical position (top to bottom)
-    edit_fields.sort(key=lambda x: x[0])
-
-    # Fill Edit fields in order:
-    # 1. Baro. Fact (first Edit)
-    # 2. Self Attraction Correction (second Edit)
-    # 3. Diffraction Correction (third Edit)
-    mapping = [
-        ('Baro. Fact', 0),
-        ('Self Attraction Correction', 1),
-        ('Diffraction Correction', 2),
-    ]
-
-    for label_text, index in mapping:
-        edit_field = edit_fields[index][1]
-        target_value = correction_values.get(label_text, '')
-        if target_value:
-            try:
-                edit_field.set_text(target_value)
-                log.ok(f"{label_text}: {target_value}")
-            except Exception as e:
-                log.fail(f"{label_text}: {e}")
-        time.sleep(0.2)
-
-    # Close the dialog
-    ok_button = corrections_dialog.child_window(title='OK', class_name='Button')
-    ok_button.click()
-    log.ok("Corrections dialog closed")
-
-    time.sleep(1)
-
-    # Uncheck System Response Compensation if set
-    sys_response_checkbox = setup_dialog.child_window(title='System Response Compensation', class_name='Button')
-    if sys_response_checkbox.is_checked():
-        sys_response_checkbox.click()
-        log.ok("System Response Compensation unchecked")
-        time.sleep(0.3)
-    else:
-        log.ok("System Response Compensation already unchecked")
-
-    # Press the Setup button in the Uncertainty group
-    setup_dialog.child_window(control_id=1241, class_name='Button').click()
-    log.ok("Uncertainties Setup button pressed")
-
-    time.sleep(2)
-
-    uncertainties_dialog = app.window(title_re='.*Uncertainties.*')
-    uncertainties_dialog.wait('visible', timeout=5)
-    log.ok("Uncertainties dialog opened")
-
-    time.sleep(1)
-
-    # Mapping: label from config -> control_id of Edit field
-    label_to_ctrl_id = {
-        'Earth Tides Factor:': 1003,
-        'Ocean Load Factor:': 1004,
-        'Barometric (µGal):': 1005,
-        'Polar Motion (µGal):': 1006,
-        'Laser (µGal):': 1007,
-        'Clock (µGal):': 1008,
-        'System Model (µGal):': 1009,
-        'Tide Swell (µGal):': 1010,
-        'Water Table (µGal):': 1011,
-        'Unmodeled (µGal):': 1012,
-        'System (µGal):': 1013,
-        'Grad. Uncert. (µGal/cm):': 1014,
-        'Gradient (µGal):': 1380,
-    }
-
-    # Fill Uncertainties fields according to config
-    uncertainties_values = config['uncertainties']
-    for label_text, target_value in uncertainties_values.items():
-        ctrl_id = label_to_ctrl_id.get(label_text)
-        if ctrl_id:
-            edit_field = uncertainties_dialog.child_window(control_id=ctrl_id, class_name='Edit')
-            edit_field.set_text(target_value)
-            log.ok(f"{label_text} {target_value}")
-            time.sleep(0.2)
-        else:
-            log.fail(f"Unknown label: '{label_text}'")
-
-    # Press Update and close the dialog
-    time.sleep(1)
-
-    uncertainties_dialog.child_window(control_id=1382, class_name='Button').click()
-    log.ok("'Update' button pressed")
-    time.sleep(1)
-
-    uncertainties_dialog.child_window(control_id=1, class_name='Button').click()
-    log.ok("'Uncertainties' dialog closed")
-    time.sleep(2)
-
-
-def comments_tab(setup_dialog, config):
-    '''Fill Comments tab with data from config'''
-    # Transition to Comments tab
-    time.sleep(1)
-    setup_dialog.set_focus()
-    time.sleep(0.5)
-    tab_control = setup_dialog.child_window(class_name='SysTabControl32')
-    tab_control.select(4)  # 4 = Comments tab
-    log.section("Comments Tab")
-    time.sleep(1)
-
-    # Fill fields on the Comments tab
-    find_and_fill_edit(setup_dialog, 'Instrument Operator:', config['comments_tab']['operator'])
-    log.ok(f"Operator: {config['comments_tab']['operator']}")
-    find_and_fill_edit(setup_dialog, 'Company/Institution:', config['comments_tab']['institution'])
-    log.ok(f"Institution: {config['comments_tab']['institution']}")
-    today = datetime.now().strftime("%Y-%m-%d")
-    comments_with_date = f"=== Reprocessing comments === \n\nDate: {today}\n\n{config['comments_tab']['comments']}"
-    comments_edit = setup_dialog.child_window(control_id=1054, class_name='Edit')
-    fill_multiline_field(comments_edit, comments_with_date, clear=True)
-    log.ok("Comments filled")
-
-
-def setup_dialog(app, main, row, config):
-    '''Open and fill the Setup dialog with data from DataFrame row and config'''
-    if not wait_main_enabled(main):
-        log.warning("Main window did not become enabled before opening Setup")
-
-    # open setup dialog
-    time.sleep(1)
-    main.menu_select('Process->Setup')
-
-    log.debug("Setup Dialog Opened")
-
-    # find setup dialog
-    dlg = app.window(title_re='.*Setup.*')
-    dlg.wait('visible', timeout=3)
-
-    info_tab(dlg, row)
-
-    system_tab(app, dlg, row)
-
-    config['uncertainties']['Grad. Uncert. (µGal/cm):'] = row.vgg_ste
-    control_tab(app, dlg, config)
-
-    comments_tab(dlg, config)
-
-    # Close Setup dialog by clicking OK button
-    time.sleep(0.5)
-    ok_button = dlg.child_window(control_id=1, class_name='Button')
-    ok_button.click()
-    log.debug("Setup Dialog Closed")
-
-
-def run_process(main):
-    '''Start processing by selecting Process->Go from the main menu'''
-    if not wait_main_enabled(main):
-        log.warning("Main window did not become enabled before Process->Go")
-
-    # Start processing: Process -> Go
-    main.menu_select('Process->Go')
-    log.debug("Process->Go")
-
-
-def overwrite_report(app, file_name=None):
-    '''Handle the case when Override Dialog appears after starting processing, and optionally set a new file name'''
-    log.section("Checking for Override Dialog")
-    # Check for Override Dialog and click Yes if it appears (appears immediately after Go)
-    try:
-        override_dialog = app.window(title_re='.*Override Dialog*')
-        override_dialog.wait('visible', timeout=3)
-        if file_name:
-            no_button = override_dialog.child_window(title='&No', class_name='Button')
-            no_button.click()
-            log.ok("No button clicked")
-            time.sleep(1)
-            change_file_name = app.window(title_re='.*Change File Name.*')
-            change_file_name.wait('visible', timeout=3)
-            edit_controls = change_file_name.child_window(control_id=1245)
-            edit_controls.set_text(file_name)
-            time.sleep(1)
-            log.ok(f"File name '{file_name}' entered in Override dialog")
-            ok_button = change_file_name.child_window(title='OK', class_name='Button')
-            ok_button.click()
-            time.sleep(1)
-            log.ok("Override dialog appeared")
-        yes_button = override_dialog.child_window(title='&Yes', class_name='Button')
-        yes_button.click()
-        log.ok("Yes button clicked")
-        time.sleep(2)
-    except:
-        log.ok("No Override dialog - continuing")
-
-
-def save_project(main):
+    '''Open a project and check that g9 has opened exactly this one'''
+    wait_main_ready(app, main)
+    main.menu_select(ids.Menu.OPEN)
+    # The title of the standard dialog follows the language of Windows
+    dialog = app.window(class_name=ids.DIALOG_CLASS)
+    wait_until(app, lambda: dialog.exists() and dialog.is_enabled(), 10, 'file dialog')
+    fill(dialog, dialog.child_window(class_name='Edit').control_id(), project_path, 'Project path')
+    close_dialog(app, dialog, 'Open Project')
+
+    title = f'Micro-g - {os.path.basename(project_path)}'
+    wait_until(app, lambda: main.window_text().lower() == title.lower(), 30,
+               f'project {project_path} was not opened')
+    wait_main_ready(app, main)
+    log.debug("Project opened")
+
+
+def save_project(app, main):
     '''Save project using the main window's menu'''
-    if not wait_main_enabled(main):
-        log.warning("Main window did not become enabled before Project->Save")
-
-    # Save project
-    time.sleep(1)
-    main.menu_select('Project->Save')
+    wait_main_ready(app, main)
+    main.menu_select(ids.Menu.SAVE)
+    wait_main_ready(app, main)
     log.info("Project Saved")
 
 
-def close_project(main):
+def close_project(app, main):
     '''Close project using the main window's menu'''
-    time.sleep(2)
-    main.menu_select('Project->Close')
+    wait_main_ready(app, main)
+    main.menu_select(ids.Menu.CLOSE)
+    wait_until(app, lambda: '.fg5' not in main.window_text().lower(), 10,
+               'project was not closed')
     log.info("Project Closed")
-    time.sleep(2)
 
 
-def close_app(main):
+# ── Setup dialog ─────────────────────────────────────────────────────────────
+
+def information_tab(app, setup, row):
+    '''Fill Information tab with data from DataFrame row'''
+    page = select_tab(app, setup, ids.Tab.INFORMATION)
+    field = ids.Information
+    fill(page, field.NAME, row['site'], 'Name')
+    fill(page, field.CODE, row['code'], 'Code')
+    fill(page, field.LATITUDE, row['latitude'], 'Latitude')
+    fill(page, field.LONGITUDE, row['longitude'], 'Longitude')
+    fill(page, field.ELEVATION, row['elevation'], 'Elevation')
+    fill(page, field.GRADIENT, row['vgg'], 'Gradient')
+    fill(page, field.TRANSFER_HEIGHT, row['transfer_height'], 'Transfer Height')
+    fill(page, field.POLAR_X, row['polar_x'], 'Polar X')
+    fill(page, field.POLAR_Y, row['polar_y'], 'Polar Y')
+    button(page, field.SET_PRESSURE).click()
+    log.ok('Nominal pressure set from the elevation')
+
+
+def system_tab(app, setup, row, config):
+    '''Fill System tab with data from DataFrame row'''
+    page = select_tab(app, setup, ids.Tab.SYSTEM)
+
+    laser = _combo(page, ids.System.LASER_TYPE).selected_text()
+    title, fields = _laser_fields(laser, row, config)
+    if fields:
+        with dialog_opened_by(app, button(page, ids.System.LASER_SETUP).click, title) as dialog:
+            for control_id, value, name in fields:
+                fill(dialog, control_id, value, name)
+    else:
+        log.ok(f'{laser}: project settings kept')
+
+    if _given(row['frequency']):
+        with dialog_opened_by(app, button(page, ids.System.ADVANCED).click,
+                              ids.Title.ADVANCED) as dialog:
+            fill(dialog, ids.Advanced.CLOCK_FREQUENCY, row['frequency'], 'Clock Frequency')
+
+
+def _given(value):
+    return value is not None and not pd.isna(value)
+
+
+def _combo(page, control_id):
+    return page.child_window(control_id=control_id, class_name='ComboBox')
+
+
+def _laser_fields(laser, row, config):
+    '''Title of the laser dialog and its fields to fill: only the values that are given'''
+    settings = config.get('laser') or {}
+    if laser == L_SERIES:
+        title = ids.Title.LASER_L_SERIES
+        fields = [(ids.LSeries.RED_LOCK, row['red'], 'Red Lock'),
+                  (ids.LSeries.BLUE_LOCK, row['blue'], 'Blue Lock')]
+    elif laser == WEO100:
+        title = ids.Title.LASER_WEO100
+        fields = [(ids.Weo100.PEAKS[peak], value, peak)
+                  for peak, value in (settings.get('peaks') or {}).items()]
+        fields.append((ids.Weo100.MODULATION_FREQUENCY, settings.get('modulation_frequency'),
+                       'Modulation Frequency'))
+    elif laser == WEO200:
+        title = ids.Title.LASER_WEO200
+        fields = [(ids.Weo200.WAVELENGTH, settings.get('wavelength'), 'Wavelength')]
+    else:
+        raise GuiError(f'laser type {laser} is not supported')
+    return title, [field for field in fields if _given(field[1])]
+
+
+def read_project_info(app, main):
+    '''Read the instrument settings of the opened project without changing them'''
+    wait_main_ready(app, main)
+    with dialog_opened_by(app, lambda: main.menu_select(ids.Menu.SETUP), ids.Title.SETUP,
+                          close_with=ids.CANCEL) as setup:
+        page = select_tab(app, setup, ids.Tab.INFORMATION)
+        setup_height = _read(page, ids.Information.SETUP_HEIGHT)
+        page = select_tab(app, setup, ids.Tab.SYSTEM)
+        model = _combo(page, ids.System.MODEL).selected_text()
+        laser = _combo(page, ids.System.LASER_TYPE).selected_text()
+        serial = _read(page, ids.System.SERIAL)
+        with dialog_opened_by(app, button(page, ids.System.ADVANCED).click, ids.Title.ADVANCED,
+                              close_with=ids.CANCEL) as dialog:
+            factory_height = _read(dialog, ids.Advanced.FACTORY_HEIGHT)
+    wait_main_ready(app, main)
+    return ProjectInfo(model, serial.strip(), laser, float(factory_height), float(setup_height))
+
+
+def _read(page, control_id):
+    return page.child_window(control_id=control_id, class_name='Edit').window_text()
+
+
+def ocean_load_files(app, page, project_path, row, config):
+    '''Compute the ocean load and delta factor files with g9 if they are needed'''
+    settings = ocean_load.get_settings(config)
+    if _combo(page, ids.Control.TIDE).selected_text() != 'ETGTAB':
+        return  # the other tide models use no files
+    action = button(page, ids.Control.TIDE_SETUP).click
+    with dialog_opened_by(app, action, ids.Title.ETGTAB, close_with=ids.CANCEL) as dialog:
+        files = [_read(dialog, i) for i in (ids.Etgtab.DELTA_FACTOR_FILE, ids.Etgtab.OCEAN_LOAD_FILE)]
+        load_on = bool(button(dialog, ids.Etgtab.LOAD_ON).get_check_state())
+        potential = _read(dialog, ids.Etgtab.POTENTIAL_FILE)
+        if not os.path.isfile(potential):
+            raise StationError(f'tidal potential file {potential} not found')
+        needed = ocean_load.must_compute(settings, project_path, *files, load_on)
+    if not needed:
+        return
+    log.info(f'Ocean load: computing for {row["latitude"]}, {row["longitude"]}, model {settings.model}'
+             f' (the project has {files[1]})')
+    with dialog_opened_by(app, action, ids.Title.ETGTAB) as dialog:
+        _run_ocean_load(app, dialog, project_path, row, settings.model)
+
+
+def _run_ocean_load(app, etgtab, project_path, row, model):
+    field = ids.OceanLoad
+    targets = ocean_load.output_files(project_path, model)
+    for path in targets:
+        path.unlink(missing_ok=True)  # files of an earlier run in the working folder
+    known = {dialog.handle for dialog in open_dialogs(app)}
+    with dialog_opened_by(app, button(etgtab, ids.Etgtab.RUN_OCEAN_LOAD).click,
+                          ids.Title.OCEAN_LOAD) as dialog:
+        for control_id, name in ((field.LATITUDE, 'latitude'), (field.LONGITUDE, 'longitude'),
+                                 (field.ELEVATION, 'elevation')):
+            shown = float(_read(dialog, control_id))
+            if abs(shown - float(row[name])) > 1e-6 * max(1, abs(shown)):
+                raise GuiError(f'ocean load: {name} is {shown}, requested {row[name]}')
+        with dialog_opened_by(app, button(dialog, field.TERMS_SETUP).click,
+                              ids.Title.LOAD_TERMS) as terms:
+            for control_id in ids.LoadTerms.MODELS[model]:
+                set_checkbox(terms, control_id, True, model)
+        fill(dialog, field.BASE_NAME, ocean_load.base_name(project_path, model), 'Base Name')
+        fill(dialog, field.OUTPUT_FOLDER, str(targets[0].parent) + os.sep, 'Output Directory')
+    # g9 does not answer while it reads the wave files, only its windows are watched
+    wait_until(app, lambda: {d.handle for d in open_dialogs(app)} <= known,
+               OCEAN_LOAD_TIMEOUT, 'ocean load was not computed')
+    waves = ocean_load.check_files(project_path, model)
+    for control_id, path in zip((ids.Etgtab.DELTA_FACTOR_FILE, ids.Etgtab.OCEAN_LOAD_FILE), targets):
+        actual = _read(etgtab, control_id)
+        if os.path.normcase(os.path.normpath(actual)) != os.path.normcase(str(path)):
+            raise GuiError(f'ocean load: the project has {actual} instead of {path}')
+    if not button(etgtab, ids.Etgtab.LOAD_ON).get_check_state():
+        raise GuiError('ocean load: the correction was switched off')
+    log.info(f'Ocean load: {targets[1].name}, ' + ', '.join(
+        f'{name[1:]} {amplitude * 1e8:.3f}' for name, (amplitude, _) in list(waves.items())[:4]) + ' µGal')
+
+
+def control_tab(app, setup, project_path, row, config):
+    '''Fill Control tab with data from config'''
+    page = select_tab(app, setup, ids.Tab.CONTROL)
+    ocean_load_files(app, page, project_path, row, config)
+
+    peak = (config.get('laser') or {}).get('peak')
+    if peak:  # WEO100 only, see match_project
+        set_checkbox(page, ids.Control.AUTO_PEAK, False, 'Auto Peak Detection')
+        item = f'WEO100 {peak[1]}'
+        _combo(page, ids.Control.PEAK).select(item)
+        if _combo(page, ids.Control.PEAK).selected_text() != item:
+            raise GuiError(f'laser peak {item} cannot be selected')
+        log.ok(f'Peak: {item}')
+
+    if corrections := config.get('corrections'):
+        with dialog_opened_by(app, button(page, ids.Control.CORRECTIONS_SETUP).click,
+                              ids.Title.CORRECTIONS) as dialog:
+            # First the check boxes: they enable the value fields
+            for name, state in (corrections.get('checkboxes') or {}).items():
+                set_checkbox(dialog, _control(ids.Corrections.CHECKBOXES, name), state, name)
+            for name, value in (corrections.get('values') or {}).items():
+                control_id = _control(ids.Corrections.VALUES, name)
+                if not value:
+                    continue
+                if dialog.child_window(control_id=control_id, class_name='Edit').is_enabled():
+                    fill(dialog, control_id, value, name)
+                else:
+                    log.ok(f'{name}: correction is off')
+
+    if row['instrument'] == 'A10':
+        set_checkbox(page, ids.Control.SYSTEM_RESPONSE, False, 'System Response Compensation')
+
+    values = dict(config.get('uncertainties') or {})
+    if row['vgg_ste'] is not None:
+        values['Grad. Uncert. (µGal/cm):'] = row['vgg_ste']
+    if values:
+        with dialog_opened_by(app, button(page, ids.Control.UNCERTAINTIES_SETUP).click,
+                              ids.Title.UNCERTAINTIES) as dialog:
+            for name, value in values.items():
+                fill(dialog, _control(ids.Uncertainties.VALUES, name), value, name)
+            button(dialog, ids.Uncertainties.UPDATE).click()
+
+
+def _control(controls, name):
+    if name not in controls:
+        raise GuiError(f'config: unknown field {name!r}, expected one of {", ".join(controls)}')
+    return controls[name]
+
+
+def comments_text(config):
+    if not config.get('comments_tab'):
+        return None
+    return (f"\n\n=== Reprocessing comments === \n\nDate: {datetime.now():%Y-%m-%d}"
+            f"\n\n{config['comments_tab']['comments']}")
+
+
+def comments_tab(app, setup, config):
+    '''Fill Comments tab with data from config'''
+    page = select_tab(app, setup, ids.Tab.COMMENTS)
+    values = config['comments_tab']
+    fill(page, ids.Comments.OPERATOR, values['operator'], 'Operator')
+    fill(page, ids.Comments.INSTITUTION, values['institution'], 'Institution')
+    fill(page, ids.Comments.TEXT, comments_text(config).replace('\n', '\r\n'), 'Comments')
+    notify_focus_lost(page, ids.Comments.TEXT)
+
+
+def setup_project(app, main, project_path, row, config):
+    '''Fill the Setup dialog with data from DataFrame row and config'''
+    wait_main_ready(app, main)
+    with dialog_opened_by(app, lambda: main.menu_select(ids.Menu.SETUP), ids.Title.SETUP) as setup:
+        information_tab(app, setup, row)
+        system_tab(app, setup, row, config)
+        control_tab(app, setup, project_path, row, config)
+        if config.get('comments_tab'):
+            comments_tab(app, setup, config)
+    wait_main_ready(app, main)
+
+
+# ── Processing ───────────────────────────────────────────────────────────────
+
+def _stamp(path):
+    '''Identity of the file contents, None if there is no file'''
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def can_start(main):
+    '''Process->Go is disabled while g9 is processing'''
+    return main.menu_item(ids.Menu.GO).is_enabled()
+
+
+def start_processing(app, main, project_path, report_path):
+    '''
+    Start Process->Go so that the reports get the requested name.
+
+    g9 offers another name only if <project>.project.txt already exists, so an
+    empty file is put there when a name different from the project is needed.
+    '''
+    main_report = report_txt_path(project_path)
+    if report_path != main_report and not os.path.exists(main_report):
+        with open(main_report, 'wb'):
+            pass
+
+    main.menu_select(ids.Menu.GO)
+    renamed = False
+    while True:
+        wait_until(app, lambda: open_dialogs(app) or not can_start(main), 15,
+                   'processing did not start')
+        dialogs = open_dialogs(app)
+        if not dialogs:
+            break
+        if dialogs[0].window_text() != ids.Title.OVERRIDE:
+            raise GuiError(f'unexpected dialog {describe_dialog(dialogs[0])}')
+        override = wait_dialog(app, ids.Title.OVERRIDE)
+        message = override.child_window(control_id=ids.Override.MESSAGE, class_name='Edit').window_text()
+        if os.path.basename(report_path).lower() in message.lower():
+            close_dialog(app, override, ids.Title.OVERRIDE, ids.Override.YES)
+        elif not renamed and report_path != main_report:
+            button(override, ids.Override.NO).click()
+            rename = wait_dialog(app, ids.Title.CHANGE_FILE_NAME)
+            name = os.path.basename(report_path).removesuffix('.project.txt')
+            fill(rename, ids.ChangeFileName.NEW_NAME, name, 'Report name')
+            close_dialog(app, rename, ids.Title.CHANGE_FILE_NAME)
+            renamed = True
+        else:
+            raise GuiError(f'g9 is going to overwrite another file: {message}')
+    if report_path != main_report and not renamed:
+        raise GuiError(f'g9 did not ask for the report name {os.path.basename(report_path)}')
+    log.info(f'Processing started, reports: {os.path.basename(report_path)}')
+
+
+def wait_processing(app, main, report_path, before, timeout):
+    '''
+    Wait until g9 finishes: Process->Go is enabled again and both reports are new.
+
+    ``timeout`` is the longest time without progress (g9 adds a line to
+    set.txt after every set), so it does not depend on the project size.
+    '''
+    paths = (report_path, set_report_path(report_path))
+    started = progress = time.monotonic()
+    last = None
+    while True:
+        if dialogs := open_dialogs(app):
+            raise GuiError(f'processing is blocked by {describe_dialog(dialogs[0])}')
+        finished = can_start(main)
+        stamps = [_stamp(path) for path in paths]
+        if finished:
+            break
+        if stamps != last:
+            last, progress = stamps, time.monotonic()
+        elif time.monotonic() - progress > timeout:
+            raise GuiError(f'processing: no progress in {timeout:g} s')
+        time.sleep(POLL)
+    for path, old, new in zip(paths, before, stamps):
+        if new is None or new == old:
+            raise GuiError(f'processing finished, but g9 did not write {path}')
+    log.info(f'Processing finished in {time.monotonic() - started:.0f} s')
+
+
+def run_single_pass(app, main, project_path, row, config, vgg, vgg_ste, transfer_height, report_name=None):
+    '''Run a single processing pass with the given parameters'''
+    row = row.copy()
+    row['vgg'], row['vgg_ste'], row['transfer_height'] = vgg, vgg_ste, transfer_height
+    setup_project(app, main, project_path, row, config)
+
+    timeout = float((config.get('processing') or {}).get('timeout_seconds') or DEFAULT_TIMEOUT)
+    report_path = report_txt_path(project_path, report_name)
+    before = [_stamp(path) for path in (report_path, set_report_path(report_path))]
+    main_report = report_txt_path(project_path)
+    try:
+        start_processing(app, main, project_path, report_path)
+        wait_processing(app, main, report_path, before, timeout)
+    finally:
+        if os.path.exists(main_report) and os.path.getsize(main_report) == 0:
+            os.remove(main_report)  # the empty file made by start_processing
+    save_project(app, main)
+
+
+# ── Application ──────────────────────────────────────────────────────────────
+
+def start_g9(config):
+    '''Start g9 and return the application and its main window'''
+    path = config['paths']['g9_exe']
+    try:
+        Application(backend='win32').connect(path=path)
+    except ProcessNotFoundError:
+        pass
+    else:
+        raise GuiError('g9 is already running; close it first')
+    app = Application(backend='win32').start(path)
+    main = app.window(title_re='.*Micro-g.*')
+    main.wait('visible enabled', timeout=30)
+    return app, main
+
+
+def close_app(app, main):
     '''Close the application'''
-    # Close the application
-    time.sleep(1)
     main.close()
+    wait_until(app, lambda: not app.is_process_running(), 15, 'g9 was not closed')
     log.info("Application closed")
 
 
-def _as_int(value):
-    '''Convert a value to an integer, returning None if conversion fails'''
+# ── Stations ─────────────────────────────────────────────────────────────────
+
+class Outcome(NamedTuple):
+    '''Result of one station for the final summary'''
+    station: str
+    ok: bool
+    detail: str
+
+
+def _process_station(app, main, row, config, force):
+    '''Process one station and return its reports: the zero-gradient pass (if any) and the final one'''
+    project_path = prepare_workspace(row['fg5_file'])
+    open_project(app, main, project_path)
+    row, config = match_project(row, config, read_project_info(app, main))
     try:
-        result = int(value)
-        return result
-    except (TypeError, ValueError):
-        return None
+        return _process_opened(app, main, project_path, row, config, force)
+    except SettingsChanged as error:
+        log.info(f'The project was changed after the reused passes, recalculating: {error}')
+        return _process_opened(app, main, project_path, row, config, force=True)
 
 
-def _report_txt_path(project_path, report_name=None):
-    '''Determine the path for the report text file based on the project path and optional report name'''
-    if report_name:
-        return os.path.join(os.path.dirname(project_path), f"{report_name}.project.txt")
-    return os.path.splitext(project_path)[0] + '.project.txt'
-
-def _run_single_pass(app, main, row, config, max_wait_time, vgg_value, vgg_ste_value, transfer_height_cm, report_file=None):
-    '''Run a single processing pass with the given parameters'''
-    row_local = row.copy()
-    row_local['vgg'] = vgg_value
-    row_local['vgg_ste'] = vgg_ste_value
-    row_local['transfer_height'] = transfer_height_cm
-
-    setup_dialog(app, main, row_local, config)
-
-    time.sleep(2)
-    run_process(main)
-    time.sleep(2)
-
-    overwrite_report(app, report_file)
-
-    log.info(f"Waiting up to {max_wait_time} seconds for processing to complete...")
-    time.sleep(max_wait_time)
-    log.info("Processing timeout reached, proceeding with save")
-    save_project(main)
+class SettingsChanged(StationError):
+    '''The final report does not match the reused _0 and _vgg reports'''
 
 
-def run_app(df, config):
-    '''Main function to run the application with the given DataFrame and configuration'''
-    result = []
+def _process_opened(app, main, project_path, row, config, force):
+    reports = []
+    reused = True
 
-    app = Application(backend='win32').start(config['paths']['g9_exe'])
+    def run_pass(vgg, vgg_ste, transfer_height, report_name=None):
+        nonlocal reused
+        reused = reused and report_name is None
+        run_single_pass(app, main, project_path, row, config,
+                        vgg, vgg_ste, transfer_height, report_name)
 
-    time.sleep(1)
+    def two_pass():
+        h_eff, report_0 = two_pass_h_eff(row, config, project_path, run_pass, force)
+        reports.append(report_0)
+        return h_eff
 
-    # find main window
-    main = app.window(title_re='.*Micro-g.*')
-    main.wait('visible', timeout=1)
+    params = resolve_g9_params(row, config, two_pass)
+    run_pass(params['vgg'], params['vgg_ste'], params['transfer_height'])
+
+    expected = expected_gravity_values(row, config, params['vgg'], params['transfer_height'])
+    expected += expected_uncertainties(config, params['vgg_ste'])
+    report, problems = load_checked(
+        report_txt_path(project_path), expected, row['instrument'], row['serial'])
+    if report is not None and reports:
+        changed = check_same_settings(reports[0], report)
+        if changed and reused and not problems:
+            raise SettingsChanged('; '.join(changed))
+        problems += [f'differs from pass _0: {problem}' for problem in changed]
+    if problems:
+        raise StationError('final report rejected: ' + '; '.join(problems))
+    for problem in check_labels(report, row, config, comments_text(config)):
+        log.warning(f'Final report: {problem}')
+    return reports + [report]
+
+
+def process_stations(df, config, force=False):
+    '''
+    Process all stations; a failed station does not stop the others.
+
+    Returns
+    -------
+    (list of dict, list of Outcome)
+        Reports of the successful stations and the outcome of every station.
+    '''
+    ocean_load.get_settings(config)  # InputError before g9 is started
+    results, outcomes = [], []
+    app = main = None
+    exe = config['paths']['g9_exe']
+    log.info(f'g9 version {file_version(exe)} ({exe})')
 
     for _, row in df.iterrows():
+        station = f"{row['site']} {row['code']}"
+        log.project_info(row['fg5_file'], station)
+        if app is None:
+            app, main = start_g9(config)
 
-        project_path = row.fg5_file
-        station_id = row.site
-        log.project_info(project_path, station_id)
+        outcome = None
+        try:
+            try:
+                reports = _process_station(app, main, row, config, force)
+                results += reports
+                gravity = reports[-1][GRAVITY_KEY]
+                outcome = Outcome(station, True, f'{gravity:.2f} µGal')
+            except StationError as error:
+                log.error(f"Station {station} skipped: {error}")
+                outcome = Outcome(station, False, str(error))
+            if '.fg5' in main.window_text().lower():
+                close_project(app, main)
+        except Exception as error:  # GUI failure: the state of g9 is unknown
+            reason = f'{type(error).__name__}: {error}'
+            log.error(f"Station {station}: g9 control failed, g9 will be restarted: {reason}")
+            log.error(f"Screenshot: {save_screenshot(config)}")
+            log.debug(traceback.format_exc())
+            outcome = outcome or Outcome(station, False, reason)
+            app.kill()
+            app = main = None
+        outcomes.append(outcome)
 
-        open_project(app, main, project_path)
+    if app is not None:
+        try:
+            close_app(app, main)
+        except Exception as error:
+            log.error(f'g9 was not closed properly and will be stopped: {error}')
+            app.kill()
+    return results, outcomes
 
-        time.sleep(1)
 
-        # Use timeout from config or default to 1 minute
-        max_wait_time = _as_int(getattr(config.get('processing', {}), 'timeout_seconds', None)) or 60
-
-        base_name = os.path.splitext(os.path.basename(project_path))[0]
-
-        params = resolve_g9_params(
-            app=app,
-            main=main,
-            row=row,
-            config=config,
-            max_wait_time=max_wait_time,
-            base_name=base_name,
-            project_path=project_path,
-            result=result,
-            run_single_pass=_run_single_pass,
-            report_txt_path=_report_txt_path
-        )
-
-        if params is None:
-            close_project(main)
-            continue
-
-        transfer_height = params['transfer_height']
-        vgg = params['vgg']
-        vgg_ste = params['vgg_ste']
-        # h_eff_plate = params['h_eff_plate']
-
-        _run_single_pass(app, main, row, config, max_wait_time, vgg, vgg_ste, transfer_height, report_file=None)
-
-        project_result = read_project(_report_txt_path(project_path))[0]
-        result.append(project_result)
-
-        close_project(main)
-
-    close_app(main)
-
-    return pd.DataFrame(result)
+def run_app(df, config, force=False):
+    '''Process all stations and return their reports as a DataFrame'''
+    return pd.DataFrame(process_stations(df, config, force)[0])

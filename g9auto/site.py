@@ -1,58 +1,88 @@
 """
 Site parameter preparation for g9auto.
 
-Accepts two input formats:
-  1. A flat pandas DataFrame row.
-  2. A nested dict loaded from a site YAML file.
+CSV rows and site YAML files use the same field names. In YAML they may be
+placed at the top level or inside ``site:``; the coefficients a, b, ua, ub,
+covab may also be grouped in ``gradient_params:``. Old names are accepted as
+aliases (see ``ALIASES``).
 
-Both are normalised to the same flat dict and then processed into a dict
-that ``run_app`` / ``info_tab`` / ``system_tab`` expect.
-
-Gradient resolution (mutually exclusive, first match wins):
-  • Column ``vgg`` present and not NaN  → used as-is.
-  • Columns ``a``, ``b`` (and optionally ``ua``, ``ub``, ``covab``) present
-    → computed via :func:`g9auto.gradient.vgg_from_quadratic`.
+Everything that can be checked without g9 is checked here, so that wrong input
+is reported before the g9 window is opened.
 
 Calibration (red / blue / frequency):
-  • Columns ``red``, ``blue``, ``frequency`` present → used as-is.
-  • Column ``date`` present → interpolated from ``config['calibration']``
-    via :func:`g9auto.calibration.interpolate`.
+  • given in the row → used as-is;
+  • otherwise interpolated for ``date`` from the calibration of the instrument
+    of this row (see :mod:`g9auto.instruments`);
+  • no calibration of this instrument → absent, the project value is kept.
+
+The gradient itself is resolved in :mod:`g9auto.params`.
 """
 
 import datetime
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Union
 
-import numpy as np
 import pandas as pd
 
-from g9auto.gradient import vgg_from_quadratic, vgg_ste_from_quadratic
+from g9auto.calibration import interpolate_laser, interpolate_rubidium
+from g9auto.errors import InputError
+from g9auto.instruments import default_type, find_profile, normalize_type, station_config
+from g9auto.heights import check_height, h_eff_from_plate, plate_from_h_eff
+
+# Field name -> old names. The first name that has a value wins.
+ALIASES = {
+    "site": ("name", "station_name", "station"),
+    "code": ("point",),
+    "vgg": ("gradient",),
+    "vgg_ste": ("gradient_ste",),
+}
+
+_REQUIRED = ("fg5_file", "site", "code", "latitude", "longitude", "elevation", "setup_height")
+_NUMBERS = (
+    "latitude", "longitude", "elevation", "setup_height", "transfer_height",
+    "h_eff", "h_eff_plate", "polar_x", "polar_y", "red", "blue", "frequency",
+    "vgg", "vgg_ste", "a", "b", "ua", "ub", "covab", "grad_h1", "grad_h2",
+    "laser_modulation_frequency",
+)
+_HEIGHT_TOLERANCE_CM = 0.01
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def prepare_dataframe(df: pd.DataFrame, config: dict, source_base_dir: Union[str, Path, None] = None) -> pd.DataFrame:
+def prepare_rows(rows, config: dict, source_base_dir: Union[str, Path, None] = None):
     """
-    Prepare a complete DataFrame of sites for ``run_app``.
-
-    Each row is processed through :func:`prepare_site`.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw DataFrame loaded from a site CSV.
-    config : dict
-        Loaded config.yaml.
+    Prepare several rows without stopping at the first bad one.
 
     Returns
     -------
-    pd.DataFrame
-        Normalised DataFrame with all columns expected by ``run_app``.
+    (list of dict, list of (str, str))
+        Prepared rows, and ``(station, reason)`` for every rejected row.
     """
-    rows = [prepare_site(row, config, source_base_dir=source_base_dir) for _, row in df.iterrows()]
+    prepared, rejected = [], []
+    for row in rows:
+        try:
+            prepared.append(prepare_site(row, config, source_base_dir=source_base_dir))
+        except InputError as error:
+            rejected.append((_label(row), str(error)))
+    return prepared, rejected
+
+
+def prepare_dataframe(
+    df: pd.DataFrame, config: dict, source_base_dir: Union[str, Path, None] = None
+) -> pd.DataFrame:
+    """
+    Prepare a complete DataFrame of sites for ``run_app``.
+
+    Raises InputError listing every bad row; use :func:`prepare_rows` to
+    continue with the good ones.
+    """
+    rows, rejected = prepare_rows((row for _, row in df.iterrows()), config, source_base_dir)
+    if rejected:
+        raise InputError("; ".join(f"{station}: {reason}" for station, reason in rejected))
     return pd.DataFrame(rows)
 
 
@@ -64,246 +94,187 @@ def prepare_site(
     """
     Resolve all parameters for a single project row.
 
-    Accepts a flat dict/Series (from CSV) **or** a nested dict that matches
-    the site YAML structure (see ``data/site_template.yaml``).
-
     Parameters
     ----------
-    row : dict, pd.Series, or nested YAML dict
-        Raw site data.  If the dict has a top-level ``site`` key the YAML
-        layout is assumed; otherwise the flat CSV layout is assumed.
+    row : dict or pd.Series
+        A CSV row or the contents of a site YAML file
+        (see ``data/site_template.yaml``).
     config : dict
         Loaded config.yaml.
 
     Returns
     -------
     dict
-        Flat dict with all keys needed by ``run_app``.
+        Flat dict with all keys needed by ``run_app``. Values that were not
+        given are absent.
+
+    Raises
+    ------
+    InputError
+        If a value is missing, malformed or implausible.
     """
-    # --- normalise input ------------------------------------------------
-    if isinstance(row, dict) and "site" in row:
-        flat = _flatten_yaml_site(row)
-    else:
-        flat = dict(row) if hasattr(row, "to_dict") else dict(row)
-        # CSV: prefer station_name over station as the g9 "Name" field
-        if "station_name" in flat and _notna(flat.get("station_name")):
-            flat["station"] = flat["station_name"]
+    flat = _flatten(row)
 
-    # --- project path (absolute) ----------------------------------------
-    flat["fg5_file"] = _resolve_fg5_path(flat.get("fg5_file", ""), source_base_dir)
+    missing = [name for name in _REQUIRED if name not in flat]
+    if missing:
+        raise InputError(f"missing required field(s): {', '.join(missing)}")
+    for name in _NUMBERS:
+        if name in flat:
+            flat[name] = _as_number(name, flat[name])
+    flat["site"] = str(flat["site"]).strip()
+    flat["code"] = str(flat["code"]).strip()
 
-    # --- date normalisation ---------------------------------------------
-    if _notna(flat.get("date")):
-        flat["date"] = _normalize_date(flat.get("date"))
+    flat["fg5_file"] = _resolve_fg5_path(flat["fg5_file"], source_base_dir)
+    if not Path(flat["fg5_file"]).is_file():
+        raise InputError(f"project file not found: {flat['fg5_file']}")
+    if "date" in flat:
+        flat["date"] = _normalize_date(flat["date"])
 
-    # --- transfer height (cm) ------------------------------------------
-    # Must be provided explicitly in site YAML/CSV.
-    # Do not derive from h_eff/config because h_eff absence triggers two-pass mode.
-    if _notna(flat.get("transfer_height")):
-        flat["transfer_height"] = round(float(flat["transfer_height"]), 4)
-    else:
-        flat["transfer_height"] = np.nan
-
-    # --- setup height (cm) ---------------------------------------------
-    if _notna(flat.get("setup_height")):
-        flat["setup_height"] = round(float(flat["setup_height"]), 4)
-    else:
-        flat["setup_height"] = np.nan
-
-    # --- height linking -------------------------------------------------
-    if _notna(flat.get("h_eff")) and _notna(flat.get("setup_height")) and not _notna(flat.get("h_eff_plate")):
-        flat["h_eff_plate"] = round(float(flat["h_eff"]) + float(flat["setup_height"]), 6)
-    if _notna(flat.get("h_eff_plate")) and _notna(flat.get("setup_height")) and not _notna(flat.get("h_eff")):
-        flat["h_eff"] = round(float(flat["h_eff_plate"]) - float(flat["setup_height"]), 6)
-
-    # --- gradient -------------------------------------------------------
-    # Compute working (local) gradient on the reduction segment:
-    #   h1 = transfer_height (or h_eff when transfer_height is missing)
-    #   h2 = h_eff_plate
-    # setup_height is not a profile height and must not be used as h1.
-    if not _notna(flat.get("vgg")):
-        h2 = _resolve_gradient_h2_m(flat)
-        if h2 is not None:
-            a = float(flat["a"])
-            b = float(flat["b"])
-            if _notna(flat.get("transfer_height")):
-                h1 = float(flat["transfer_height"]) / 100.0
-            elif _notna(flat.get("h_eff")):
-                h1 = float(flat["h_eff"]) / 100.0
-            else:
-                h1 = float(flat.get("grad_h1", 0.0)) / 100.0
-            vgg_m = vgg_from_quadratic(a, b, h1, h2 / 100.0)
-            flat["vgg"] = round(vgg_m / 100.0, 6)  # uGal/m → uGal/cm
-
-    if not _notna(flat.get("vgg_ste")):
-        h2 = _resolve_gradient_h2_m(flat)
-        if h2 is not None:
-            ua = float(flat.get("ua", 0.0))
-            ub = float(flat.get("ub", 0.0))
-            covab = float(flat.get("covab", 0.0))
-            if _notna(flat.get("transfer_height")):
-                h1 = float(flat["transfer_height"]) / 100.0
-            elif _notna(flat.get("h_eff")):
-                h1 = float(flat["h_eff"]) / 100.0
-            else:
-                h1 = float(flat.get("grad_h1", 0.0)) / 100.0
-            ste_m = vgg_ste_from_quadratic(ua, ub, covab, h1, h2 / 100.0)
-            flat["vgg_ste"] = round(ste_m / 100.0, 6)  # uGal/m → uGal/cm
-
-    # --- calibration: laser + Rb ----------------------------------------
-    date = flat.get("date")
-    if _notna(date):
-        date = _normalize_date(date)
-        flat["date"] = date
-        try:
-            from g9auto.calibration import interpolate
-            cal = interpolate(config, date)
-            flat.setdefault("red", cal["red"])
-            flat.setdefault("blue", cal["blue"])
-            flat.setdefault("frequency", cal["frequency_hz"])
-        except (ValueError, KeyError):
-            pass  # calibration section absent or date out of range
-
-    # --- polar motion from IERS by date ---------------------------------
-    if (not _notna(flat.get("polar_x")) or not _notna(flat.get("polar_y"))) and _notna(flat.get("date")):
-        polar = _polar_motion_for_date(flat["date"])
-        if polar is not None:
-            flat["polar_x"], flat["polar_y"] = polar
-
-    # --- defaults for optional fields -----------------------------------
-    flat.setdefault("polar_x", 0.0)
-    flat.setdefault("polar_y", 0.0)
-    # flat.setdefault("comments", "")
-    flat.setdefault("order", "")
-
+    _link_heights(flat)
+    _set_instrument(flat, config)
+    profile = find_profile(config, flat["instrument"], flat.get("serial"))
+    flat = calibrate(flat, station_config(config, profile))
+    _fill_polar_motion(flat)
     return flat
 
 
 # ---------------------------------------------------------------------------
-# Site YAML → flat dict
+# Steps of prepare_site
 # ---------------------------------------------------------------------------
 
-def _flatten_yaml_site(data: dict) -> dict:
-    """
-    Flatten a nested site YAML dict into the same flat layout as a CSV row.
-
-    ::
-
-        fg5_file: path/to/project.fg5
-        date: 2024-09-15
-        site:
-          name: ...
-          code: ...
-          gradient: -3.086          # Option A: direct value
-          gradient_ste: 0.03
-          gradient_params:          # Option B: quadratic params
-            a: -300.0
-            ...
-
-    The two gradient options are mutually exclusive; Option A wins if both
-    are specified.
-    """
-    flat: dict = {}
-    flat["fg5_file"] = data.get("fg5_file", "")
-    flat["date"] = data.get("date")
-
-    site = data.get("site", {})
-    flat["station"] = site.get("name", "")
-    flat["point"] = site.get("code", "")
-    flat["latitude"] = float(site.get("latitude", 0.0))
-    flat["longitude"] = float(site.get("longitude", 0.0))
-    flat["elevation"] = float(site.get("elevation", 0.0))
-    if _notna(site.get("h_eff")):
-        flat["h_eff"] = float(site.get("h_eff"))
-    if _notna(site.get("h_eff_plate")):
-        flat["h_eff_plate"] = float(site.get("h_eff_plate"))
-    if _notna(site.get("setup_height")):
-        flat["setup_height"] = float(site.get("setup_height"))
-    if _notna(site.get("transfer_height")):
-        flat["transfer_height"] = float(site.get("transfer_height"))
-    if _notna(site.get("polar_x")):
-        flat["polar_x"] = float(site.get("polar_x"))
-    if _notna(site.get("polar_y")):
-        flat["polar_y"] = float(site.get("polar_y"))
-
-    # Gradient: Option A — direct value
-    if _notna(site.get("gradient")):
-        flat["vgg"] = float(site["gradient"])
-        flat["vgg_ste"] = float(site.get("gradient_ste", 0.0))
-
-    # Gradient: Option B — quadratic profile parameters
-    elif "gradient_params" in site:
-        p = site["gradient_params"]
-        flat["a"] = float(p["a"])
-        flat["b"] = float(p["b"])
-        flat["ua"] = float(p.get("ua", 0.0))
-        flat["ub"] = float(p.get("ub", 0.0))
-        flat["covab"] = float(p.get("covab", 0.0))
-        flat["grad_h1"] = float(p.get("h1", 0.0))
-        if _notna(p.get("h2")):
-            flat["grad_h2"] = float(p.get("h2"))
-
-    # Optional explicit calibration overrides (prefer top-level keys).
-    for key in ("red", "blue", "frequency"):
-        if _notna(data.get(key)):
-            flat[key] = float(data[key])
-        elif _notna(site.get(key)):
-            flat[key] = float(site[key])
-
+def _flatten(row) -> dict:
+    """Return a flat dict with canonical names and without empty values."""
+    data = dict(row)
+    flat = {}
+    nested = data.pop("site") if isinstance(data.get("site"), dict) else {}
+    for source in (nested, data):
+        for key, value in source.items():
+            if key == "gradient_params":
+                for name, number in (value or {}).items():
+                    if _notna(number):
+                        flat[{"h1": "grad_h1", "h2": "grad_h2"}.get(name, name)] = number
+            elif _notna(value):
+                flat[key] = value
+    for name, aliases in ALIASES.items():
+        for alias in aliases:
+            value = flat.pop(alias, None)
+            if value is not None:
+                flat.setdefault(name, value)
     return flat
+
+
+def _set_instrument(flat: dict, config: dict) -> None:
+    """Instrument type of the station, or the default one of the config."""
+    flat["instrument"] = (normalize_type(flat["instrument"]) if "instrument" in flat
+                          else default_type(config))
+    if "serial" in flat:
+        flat["serial"] = str(flat["serial"]).strip()
+
+
+def _link_heights(flat: dict) -> None:
+    """Check the heights and derive h_eff from h_eff_plate or vice versa."""
+    for name in ("setup_height", "h_eff", "h_eff_plate", "transfer_height"):
+        if name in flat:
+            check_height(name, flat[name])
+    setup = flat["setup_height"]
+    if "h_eff" in flat and "h_eff_plate" in flat:
+        expected = flat["h_eff_plate"] + setup
+        if abs(flat["h_eff"] - expected) > _HEIGHT_TOLERANCE_CM:
+            raise InputError(
+                f"h_eff = {flat['h_eff']} cm contradicts h_eff_plate + setup_height"
+                f" = {expected:.3f} cm"
+            )
+    elif "h_eff" in flat:
+        flat["h_eff_plate"] = round(plate_from_h_eff(flat["h_eff"], setup), 6)
+    elif "h_eff_plate" in flat:
+        flat["h_eff"] = round(h_eff_from_plate(flat["h_eff_plate"], setup), 6)
+
+
+def calibrate(row, config: dict):
+    """
+    Fill the laser and clock values that are not given in the row.
+
+    ``config`` holds the calibration of the instrument of this row (see
+    :func:`g9auto.instruments.station_config`). Values without calibration
+    stay absent: g9auto then keeps the values of the project. Values filled by
+    an earlier call are replaced. Returns a new row.
+    """
+    row = row.copy()
+    given = [name for name in ("red", "blue", "frequency")
+             if name in row and _notna(row[name]) and name not in _interpolated(row)]
+    for name in _interpolated(row):
+        row[name] = math.nan
+
+    calibration = config.get("calibration") or {}
+    need_laser = bool(calibration.get("laser")) and not {"red", "blue"} <= set(given)
+    need_clock = bool(calibration.get("rubidium")) and "frequency" not in given
+    if (need_laser or need_clock) and not ("date" in row and _notna(row["date"])):
+        raise InputError("date is required to interpolate the calibration")
+    values = {}
+    if need_laser:
+        laser = interpolate_laser(config, row["date"])
+        values.update(red=laser["red"], blue=laser["blue"])
+    if need_clock:
+        values["frequency"] = interpolate_rubidium(config, row["date"])["frequency_hz"]
+    filled = [name for name in values if name not in given]
+    for name in filled:
+        row[name] = values[name]
+    row["interpolated"] = " ".join(filled)
+
+    for name in ("red", "blue"):
+        if name in row and _notna(row[name]) and not 632.9 < row[name] < 633.1:
+            raise InputError(f"{name} = {row[name]} is not a HeNe wavelength in nm")
+    if "frequency" in row and _notna(row["frequency"]) and not 9.99e6 < row["frequency"] < 10.01e6:
+        raise InputError(f"frequency = {row['frequency']} is not a 10 MHz clock value in Hz")
+    return row
+
+
+def _interpolated(row) -> list:
+    names = row["interpolated"] if "interpolated" in row else ""
+    return names.split() if isinstance(names, str) else []
+
+
+def _fill_polar_motion(flat: dict) -> None:
+    """Take missing pole coordinates from the IERS table."""
+    if "polar_x" in flat and "polar_y" in flat:
+        return
+    if "date" not in flat:
+        raise InputError("date is required to compute polar_x and polar_y")
+    x, y = _polar_motion_for_date(flat["date"])
+    flat.setdefault("polar_x", x)
+    flat.setdefault("polar_y", y)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _label(row) -> str:
+    flat = _flatten(row)
+    parts = [str(flat[name]) for name in ("site", "code") if name in flat]
+    return " ".join(parts) or str(flat.get("fg5_file", "(unnamed row)"))
+
+
+def _as_number(name: str, value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise InputError(f"{name} = {value!r} is not a number") from None
+    if not math.isfinite(number):
+        raise InputError(f"{name} = {value!r} is not a finite number")
+    return number
+
+
 def _normalize_date(value) -> datetime.date:
     """Convert date-like values to ``datetime.date``."""
-    if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
-        return value
-    if isinstance(value, str):
-        return datetime.date.fromisoformat(value)
-    if hasattr(value, "date"):
+    if isinstance(value, datetime.datetime):  # pd.Timestamp included
         return value.date()
-    raise ValueError(f"Unsupported date value: {value!r}")
-
-
-def _effective_height_cm_from_config(config: dict) -> Union[float, None]:
-    """Resolve default effective height in cm from config gravimeter section."""
-    grav = config.get("gravimeter", {})
-    meter_type = str(grav.get("type", "")).strip().upper()
-    defaults = grav.get("effective_height_cm", {})
-    if meter_type and meter_type in defaults:
-        return float(defaults[meter_type])
-    return None
-
-
-def _effective_height_m(flat: dict, config: dict) -> Union[float, None]:
-    """Resolve effective height in metres for gradient computations."""
-    if _notna(flat.get("h_eff_plate")):
-        return float(flat["h_eff_plate"])
-    if _notna(flat.get("h_eff")):
-        return float(flat["h_eff"])
-    fallback_cm = _effective_height_cm_from_config(config)
-    if fallback_cm is not None:
-        return float(fallback_cm) / 100.0
-    return None
-
-
-def _resolve_gradient_h2_m(flat: dict) -> Union[float, None]:
-    """Resolve h2 for quadratic gradient computation.
-
-    Returns None when h_eff_plate/h_eff are not explicitly provided.
-    Config fallback is intentionally excluded: gradient must be computed
-    from real data, not an instrument default.
-    """
-    if _notna(flat.get("grad_h2")):
-        return float(flat["grad_h2"])
-    if _notna(flat.get("h_eff_plate")):
-        return float(flat["h_eff_plate"])
-    if _notna(flat.get("h_eff")):
-        return float(flat["h_eff"])
-    return None
+    if isinstance(value, datetime.date):
+        return value
+    try:
+        return datetime.date.fromisoformat(str(value).strip())
+    except ValueError:
+        raise InputError(f"date = {value!r} is not in the form YYYY-MM-DD") from None
 
 
 @lru_cache(maxsize=1)
@@ -312,32 +283,30 @@ def _get_iers_table():
     return iers.IERS_Auto.open()
 
 
-def _polar_motion_for_date(date: datetime.date) -> Union[tuple[float, float], None]:
-    """Return (polar_x, polar_y) from IERS table for a measurement date."""
-    try:
-        from astropy.time import Time
+def _polar_motion_for_date(date: datetime.date) -> tuple[float, float]:
+    """Return (polar_x, polar_y) in arcseconds from the IERS table."""
+    from astropy.time import Time
 
-        ts = pd.Timestamp(date)
-        iers_table = _get_iers_table()
-        x, y = iers_table.pm_xy(Time(ts.to_datetime64()))
+    try:
+        x, y = _get_iers_table().pm_xy(Time(pd.Timestamp(date).to_datetime64()))
         return float(x.value), float(y.value)
-    except (ImportError, AttributeError, TypeError, ValueError):
-        return None
+    except (OSError, IndexError, TypeError, ValueError) as error:
+        raise InputError(
+            f"no IERS polar motion for {date} ({error}); give polar_x and polar_y"
+        ) from error
+
 
 def _notna(value) -> bool:
-    """Return True if value is present and not NaN/None."""
-    if value is None:
-        return False
-    try:
-        return not (isinstance(value, float) and np.isnan(value))
-    except (TypeError, ValueError):
-        return True
+    """Return True if a cell has a value (not None, NaN, NaT or blank text)."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (dict, list)):
+        return bool(value)
+    return not pd.isna(value)
 
 
 def _resolve_fg5_path(path_value, source_base_dir: Union[str, Path, None]) -> str:
     """Return absolute path for FG5 project file."""
-    if not path_value:
-        return ""
     p = Path(str(path_value).strip())
     if p.is_absolute():
         return str(p)
@@ -350,9 +319,6 @@ def _resolve_fg5_path(path_value, source_base_dir: Union[str, Path, None]) -> st
 
     # Then try relative to source file directory (site yaml / batch csv location).
     if source_base_dir:
-        from_source = (Path(source_base_dir) / p).resolve()
-        if from_source.exists():
-            return str(from_source)
-        return str(from_source)
+        return str((Path(source_base_dir) / p).resolve())
 
     return str(as_is)

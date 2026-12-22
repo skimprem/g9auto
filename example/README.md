@@ -31,20 +31,26 @@ g9auto run --data example/sites_akto_batch.csv --station 1303 --config config.ya
 ```
 
 Use this mode to process a list of points. The CSV intentionally contains
-only fields required by `g9auto.site.prepare_site` and `run_app`:
+only the fields needed for this example (the YAML file uses the same names):
 
 - `fg5_file`
-- `site` (mapped to station)
+- `site` (station name, g9 "Name")
 - `code`
 - `latitude`, `longitude`, `elevation`
 - `a`, `b`, `ua`, `ub`, `covab` (gradient parameters)
-- `setup_height` (required, cm)
+- `setup_height` (required, cm; the value and sign shown by g9)
 - `date` (for laser/Rb and polar x/y interpolation)
+
+## 3) FG5 and FG5-X
+
+Add the columns `instrument` (`FG5` or `FG5-X`) and, optionally, `serial`:
+[`sites_fg5_batch.csv`](sites_fg5_batch.csv). The A10 data of `config.yaml` are not applied to them;
+the calibration of your FG5 goes to the list `instruments` of the config.
 
 Notes:
 
 - `polar_x` and `polar_y` are computed automatically from `date` (IERS).
-- `transfer_height` must be provided in input (YAML/CSV).
+- If `transfer_height` is omitted, the result refers to the effective height.
 - If `h_eff` is omitted, `run_app` performs two runs (`vgg = 0` and
 	`vgg = -3.086`), computes effective height by:
 	`h_eff = (gravity(-3.086) - gravity(0)) / -3.086`, then runs final

@@ -12,7 +12,14 @@ dependencies = [
     "pandas",
     "PyYAML",
     "astropy",
+    "Pillow",
 ]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [project.scripts]
 g9auto = "g9auto.cli:main"

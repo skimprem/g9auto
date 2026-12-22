@@ -8,11 +8,16 @@ paths:
   g9_exe: C:\Program Files (x86)\Micro-g LaCoste Inc\bin\g9.exe
 
 gravimeter:
-  # Active instrument type used for default effective height, when h_eff is not provided.
+  # Instrument type of the stations that do not name one: A10, FG5 or FG5-X.
   type: A10
+  # The sections comments_tab, corrections, uncertainties and calibration of
+  # this file belong to the A10 with this serial number and are never applied
+  # to another instrument. Other instruments: see "instruments" at the end.
+  serial: "063"
+  # Effective height above the plate plane, used if neither h_eff nor the
+  # gradient profile (a, b) is given. FG5 and FG5-X have no default.
   effective_height_cm:
     A10: 68.3
-    FG5: 122.0
 
 comments_tab:
   operator: Roman Sermiagin
@@ -52,7 +57,7 @@ uncertainties:
 calibration:
 
   # Laser wavelengths (HeNe iodine-stabilized, L Series).
-  # Units: fm (femtometres, 1e-15 m). Values represent the measured
+  # Units: nm; ste in fm (1e-15 m). Values represent the measured
   # wavelength of the red (632 nm) and blue (doubled) beams.
   # ste — standard error of the mean of the calibration measurement.
   laser:
@@ -94,5 +99,40 @@ calibration:
       type: ref
 
 processing:
-  # Date of the measurement to process. Used for interpolation of calibration data.
+  # Longest time without a new processed set, seconds. Then the station is
+  # reported as failed. It does not depend on the number of sets.
   timeout_seconds: 60
+
+# Files of the ocean load (.olf) and delta factors (.dff) for projects with
+# the ETGTAB tide and the ocean load switched on.
+ocean_load:
+  # always:  compute the files with g9 for every station, even if the project files exist
+  # missing: compute them only if the files named in the project do not exist
+  # never:   a missing file is an error of the station
+  compute: always
+  # FES2004 (about 20 s per station, no Mf, Mm, Ssa waves), Schwiderski (default of g9) or CSR
+  model: FES2004
+
+# Other instruments. Every section is optional: what is not given here is left
+# as it is in the g9 project, with a warning in the log. The sections have the
+# same form as above. Example (replace <...> with the data of your instrument):
+#
+# instruments:
+#   - type: FG5              # A10, FG5 or FG5-X
+#     serial: "<S/N>"        # as in g9
+#     calibration:
+#       rubidium:
+#         - {date: <YYYY-MM-DD>, frequency: <MHz>, frequency_ste: <MHz>}
+#     laser:                 # WEO100
+#       peaks: {ID: <nm>, IE: <nm>, IF: <nm>, IG: <nm>, IH: <nm>, II: <nm>, IJ: <nm>}
+#       peak: <ID..IJ>       # working peak; switches Auto Peak Detection off
+#       modulation_frequency: <Hz>
+#     corrections:
+#       checkboxes: {Reference Xo: true}
+#       values: {}
+#     uncertainties: {}
+#     comments_tab: {operator: "", institution: "", comments: ""}
+#   - type: FG5-X
+#     serial: "<S/N>"
+#     laser: {wavelength: <nm>}   # WEO200
+instruments: []

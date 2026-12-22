@@ -1,0 +1,2 @@
+fg5_file;instrument;serial;site;code;latitude;longitude;elevation;setup_height;a;b;date
+C:\path\to\project.fg5;FG5;000;station;0001;50.0;60.0;200;10.0;-300;0;2023-07-28

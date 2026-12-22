@@ -4,7 +4,8 @@ Command-line interface for g9auto.
 Commands
 --------
 run     Run the automation workflow (CSV list or single-site YAML).
-init    Copy the default config.yaml template to the current directory.
+config-init
+        Copy the default config.yaml template to the current directory.
 site-init
         Copy the single-site site_template.yaml to the current directory.
 """
@@ -17,6 +18,8 @@ from pathlib import Path
 
 import yaml
 
+from g9auto import __version__
+from g9auto.errors import G9AutoError
 from g9auto.logger import get_logger, setup_logging
 
 # ---------------------------------------------------------------------------
@@ -67,10 +70,9 @@ def cmd_run(args):
     _setup_logging(config)
 
     log = get_logger()
+    log.info(f"g9auto version {__version__}")
     log.info(f"Config file: {Path(args.config).resolve()}")
 
-    from g9auto.core import run_app
-    from g9auto.site import prepare_dataframe, prepare_site
 
     # ── Mode A: single-site YAML ─────────────────────────────────────────
     if args.site:
@@ -81,9 +83,10 @@ def cmd_run(args):
             sys.exit(1)
         with open(site_path, encoding="utf-8") as f:
             raw = yaml.safe_load(f)
-        row = prepare_site(raw, config, source_base_dir=site_path.parent)
-        df = pd.DataFrame([row])
-        run_app(df, config)
+        if not isinstance(raw, dict):
+            log.error(f"{site_path} is not a site description")
+            sys.exit(1)
+        _process([raw], config, site_path.parent, args.force)
         return
 
     # ── Mode B: CSV list of sites ─────────────────────────────────────────
@@ -105,6 +108,8 @@ def cmd_run(args):
         dtype={
             'site': str,
             'code': str,
+            'serial': str,
+            'instrument': str,
         }
     )
 
@@ -123,8 +128,35 @@ def cmd_run(args):
             )
             sys.exit(1)
 
-    df = prepare_dataframe(df, config, source_base_dir=data_path.parent)
-    run_app(df, config)
+    _process([row for _, row in df.iterrows()], config, data_path.parent, args.force)
+
+
+def _process(rows, config, base_dir, force):
+    '''Check all rows, process the good ones and print the summary.'''
+    from g9auto.core import Outcome, process_stations
+    from g9auto.site import prepare_rows
+
+    log = get_logger()
+    prepared, rejected = prepare_rows(rows, config, source_base_dir=base_dir)
+    outcomes = [Outcome(station, False, reason) for station, reason in rejected]
+    for station, reason in rejected:
+        log.error(f"Station {station} skipped, wrong input: {reason}")
+    if prepared:
+        try:
+            outcomes += process_stations(pd.DataFrame(prepared), config, force)[1]
+        except G9AutoError as error:  # wrong config or g9 cannot be started
+            log.error(str(error))
+            sys.exit(1)
+
+    done = sum(outcome.ok for outcome in outcomes)
+    log.info(f"Summary: {done} of {len(outcomes)} station(s) processed")
+    for station, ok, detail in outcomes:
+        if ok:
+            log.info(f"  processed  {station}: {detail}")
+        else:
+            log.error(f"  skipped    {station}: {detail}")
+    if done < len(outcomes):
+        sys.exit(1)
 
 
 def _detect_sep(path: Path) -> str:
@@ -238,6 +270,11 @@ For command-specific help use:
         "--site",
         metavar="FILE",
         help="Single-site YAML file (alternative to --data).",
+    )
+    run_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Run the _0 and _vgg passes again even if their reports are valid.",
     )
     run_parser.set_defaults(func=cmd_run)
 

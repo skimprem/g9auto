@@ -10,6 +10,21 @@ from typing import Union
 
 import numpy as np
 
+from g9auto.errors import InputError
+
+
+def interpolate_laser(config: dict, date: Union[datetime.date, str]) -> dict:
+    """Interpolate ``red``, ``blue`` (nm) and ``red_ste``, ``blue_ste`` (fm)."""
+    return _interpolate(config, date, "laser", ("red", "red_ste", "blue", "blue_ste"))
+
+
+def interpolate_rubidium(config: dict, date: Union[datetime.date, str]) -> dict:
+    """Interpolate ``frequency``, ``frequency_ste`` (MHz) and add ``frequency_hz``."""
+    result = _interpolate(config, date, "rubidium", ("frequency", "frequency_ste"))
+    # Convenience value in Hz for direct use with g9 app
+    result["frequency_hz"] = result["frequency"] * 1e6
+    return result
+
 
 def interpolate(config: dict, date: Union[datetime.date, str]) -> dict:
     """
@@ -26,9 +41,9 @@ def interpolate(config: dict, date: Union[datetime.date, str]) -> dict:
     Returns
     -------
     dict with keys:
-        red           – red laser wavelength, fm
+        red           – red laser wavelength, nm
         red_ste       – interpolated std. error, fm
-        blue          – blue laser wavelength, fm
+        blue          – blue laser wavelength, nm
         blue_ste      – interpolated std. error, fm
         frequency     – Rb frequency standard, MHz
         frequency_ste – interpolated std. error, MHz
@@ -36,42 +51,31 @@ def interpolate(config: dict, date: Union[datetime.date, str]) -> dict:
 
     Raises
     ------
-    ValueError
-        If ``date`` is outside the calibration range for either instrument.
-    KeyError
-        If the ``calibration`` section is missing from ``config``.
+    InputError (a ValueError)
+        If the calibration is absent or ``date`` is outside its range.
     """
-    if isinstance(date, str):
-        date = datetime.date.fromisoformat(date)
+    return {**interpolate_laser(config, date), **interpolate_rubidium(config, date)}
 
-    cal = config["calibration"]
-    result = {}
 
-    # --- Laser ---------------------------------------------------------------
-    laser_records = sorted(cal["laser"], key=lambda r: r["date"])
-    _check_range(date, [r["date"] for r in laser_records], instrument="laser")
+def _interpolate(config, date, instrument, fields) -> dict:
+    date = _as_date(date)
+    records = (config.get("calibration") or {}).get(instrument)
+    if not records:
+        raise InputError(f"No {instrument} calibration in the config (calibration.{instrument})")
+    records = sorted(records, key=lambda r: _as_date(r["date"]))
+    dates = [_as_date(r["date"]) for r in records]
+    _check_range(date, dates, instrument)
 
-    laser_x = np.array([r["date"].toordinal() for r in laser_records], dtype=float)
+    x = np.array([d.toordinal() for d in dates], dtype=float)
     target = float(date.toordinal())
+    return {
+        name: float(np.interp(target, x, np.array([r[name] for r in records], dtype=float)))
+        for name in fields
+    }
 
-    for field in ("red", "red_ste", "blue", "blue_ste"):
-        y = np.array([r[field] for r in laser_records], dtype=float)
-        result[field] = float(np.interp(target, laser_x, y))
 
-    # --- Rubidium ------------------------------------------------------------
-    rb_records = sorted(cal["rubidium"], key=lambda r: r["date"])
-    _check_range(date, [r["date"] for r in rb_records], instrument="rubidium")
-
-    rb_x = np.array([r["date"].toordinal() for r in rb_records], dtype=float)
-
-    for field in ("frequency", "frequency_ste"):
-        y = np.array([r[field] for r in rb_records], dtype=float)
-        result[field] = float(np.interp(target, rb_x, y))
-
-    # Convenience value in Hz for direct use with g9 app
-    result["frequency_hz"] = result["frequency"] * 1e6
-
-    return result
+def _as_date(value) -> datetime.date:
+    return datetime.date.fromisoformat(value) if isinstance(value, str) else value
 
 
 def _check_range(
@@ -79,10 +83,10 @@ def _check_range(
     cal_dates: list,
     instrument: str,
 ) -> None:
-    """Raise ValueError if date is outside the calibration range."""
+    """Raise InputError if date is outside the calibration range."""
     lo, hi = min(cal_dates), max(cal_dates)
     if not (lo <= date <= hi):
-        raise ValueError(
+        raise InputError(
             f"Date {date} is outside the {instrument} calibration range "
             f"[{lo}, {hi}]. Extrapolation is not supported."
         )
